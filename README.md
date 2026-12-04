@@ -19,13 +19,22 @@ Android phone ──USB (MTP)──▶ hpdrive ──WebDAV on 127.0.0.1──�
 3. **WebDAV server** (`Sources/DAV.swift`). A small server that listens only on loopback. It refuses requests that carry an `Origin` header or a foreign `Host` header, which blocks access from web pages and DNS rebinding.
 4. **Daemon** (`Sources/main.swift`). It waits for IOKit notifications about a USB interface named `MTP`. iPhones and cameras use PTP, so it leaves them alone. When a phone arrives, it opens a session and waits until access is allowed on the phone. It then mounts the volume with `mount_webdav` and force-unmounts it when the phone is unplugged.
 
-## Requirements
+## Download and install
 
-- macOS 13 or later, Apple Silicon or Intel
-- Xcode Command Line Tools, for `swiftc`: `xcode-select --install`
-- An Android phone in **File transfer** USB mode
+1. Download `hpdrive-x.y.z.dmg` from the [latest release](https://github.com/farhanlhsn/hpdrive/releases/latest).
+2. Open the disk image and drag **hpdrive** into **Applications**.
+3. Open hpdrive from Applications. It installs its background service, then confirms with a message.
+4. Plug in the phone, unlock it, choose **File transfer**, and tap **Allow** when asked about access to phone data. The phone shows up in Finder's sidebar under *Locations*.
 
-## Install
+The app is not notarized by Apple. The first time you open it, macOS may say it cannot verify the developer. Open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, then open hpdrive again.
+
+To uninstall, open hpdrive again and click **Uninstall**, then move it to the Trash.
+
+Requirements: macOS 13 or later, on Apple Silicon or Intel, and an Android phone in **File transfer** USB mode.
+
+## Build from source
+
+You need the Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/farhanlhsn/hpdrive.git
@@ -33,17 +42,20 @@ cd hpdrive
 make install
 ```
 
-This builds the binary, installs it to `~/.local/share/hpdrive/`, links `~/.local/bin/hpdrive`, and adds a LaunchAgent (`local.hpdrive`) that starts it at login.
+This builds the binary, installs it to `~/.local/share/hpdrive/`, links `~/.local/bin/hpdrive`, and adds a LaunchAgent (`local.hpdrive`) that starts it at login. The app and `make install` use the same LaunchAgent, so installing one replaces the other.
 
-Then plug in the phone, unlock it, choose **File transfer**, and tap **Allow** when asked about access to phone data. The phone shows up in Finder's sidebar under *Locations*.
+`make dmg VERSION=1.2.3` builds the universal app and disk image into `.build/release/`.
 
 ## Commands
+
+With the app, the command-line tool is `/Applications/hpdrive.app/Contents/MacOS/hpdrive`.
 
 | Command | What it does |
 | --- | --- |
 | `hpdrive status` | Shows whether a phone is connected and where it is mounted |
 | `hpdrive mount` | Mounts the connected phone again, for example after you ejected it in Finder |
 | `make run` | Runs in the foreground with request logging (stop the LaunchAgent first) |
+| `hpdrive install` / `hpdrive uninstall` | Adds or removes the login service without the dialog |
 | `make uninstall` | Removes the binary and the LaunchAgent |
 
 The log is written to `~/Library/Logs/hpdrive.log`.

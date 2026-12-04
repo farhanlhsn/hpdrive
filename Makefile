@@ -7,7 +7,7 @@ UID       := $(shell id -u)
 
 SOURCES   := $(wildcard Sources/*.swift)
 
-.PHONY: all build install uninstall run clean
+.PHONY: all build install uninstall run clean dmg
 
 all: build
 
@@ -28,7 +28,7 @@ install: build
 	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
 	'<plist version="1.0"><dict>' \
 	'  <key>Label</key><string>$(LABEL)</string>' \
-	'  <key>ProgramArguments</key><array><string>$(PREFIX)/hpdrive</string></array>' \
+	'  <key>ProgramArguments</key><array><string>$(PREFIX)/hpdrive</string><string>run</string></array>' \
 	'  <key>RunAtLoad</key><true/>' \
 	'  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>' \
 	'  <key>LimitLoadToSessionType</key><string>Aqua</string>' \
@@ -48,6 +48,10 @@ uninstall:
 ## Run in the foreground with request logging (stop the LaunchAgent first).
 run: build
 	HPDRIVE_DEBUG=1 .build/hpdrive
+
+## Build a universal hpdrive.app and .dmg into .build/release (VERSION=x.y.z).
+dmg:
+	scripts/build-dmg.sh $(VERSION)
 
 clean:
 	rm -rf .build

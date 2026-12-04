@@ -136,24 +136,35 @@ func handleNewInterfaces(_ iter: io_iterator_t) {
 // MARK: - Entry
 
 let args = CommandLine.arguments.dropFirst()
+let inAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
 switch args.first {
 case "mount":
     guard let s = try? String(contentsOf: urlFile, encoding: .utf8), let url = URL(string: s) else {
-        print("Tidak ada HP yang tersambung. Colok HP, buka kuncinya, pilih 'Transfer file'."); exit(1)
+        print("No phone connected. Plug it in, unlock it and choose 'File transfer'."); exit(1)
     }
-    if let mp = existingMounts(of: url).first { print("Sudah terpasang di \(mp)"); exit(0) }
-    if let mp = mount(url) { print("Terpasang di \(mp)"); exit(0) }
+    if let mp = existingMounts(of: url).first { print("Already mounted at \(mp)"); exit(0) }
+    if let mp = mount(url) { print("Mounted at \(mp)"); exit(0) }
     exit(1)
 case "status":
     if let s = try? String(contentsOf: urlFile, encoding: .utf8), let url = URL(string: s) {
-        print("HP tersambung: \(url.lastPathComponent)")
-        print(existingMounts(of: url).first.map { "Terpasang di \($0)" } ?? "Belum terpasang (jalankan: hpdrive mount)")
-    } else { print("Tidak ada HP yang tersambung.") }
+        print("Phone connected: \(url.lastPathComponent)")
+        print(existingMounts(of: url).first.map { "Mounted at \($0)" } ?? "Not mounted (run: hpdrive mount)")
+    } else { print("No phone connected.") }
     exit(0)
-case nil, "run":
+case "install":
+    do { try installAgent(binary: Bundle.main.executablePath ?? CommandLine.arguments[0]); print("Installed and started (\(agentLabel)).") }
+    catch { print("Install failed: \(error)"); exit(1) }
+    exit(0)
+case "uninstall":
+    uninstallAgent(); print("Uninstalled."); exit(0)
+case "run":
     break
+case nil where !inAppBundle:
+    break // plain binary started without arguments: run the daemon
+case nil:
+    runInstallerUI() // opened from Finder
 default:
-    print("Pemakaian: hpdrive [run|mount|status]"); exit(1)
+    print("Usage: hpdrive [run|mount|status|install|uninstall]"); exit(1)
 }
 
 signal(SIGPIPE, SIG_IGN)
