@@ -2,6 +2,7 @@
 // Idles with no CPU use until a phone is plugged in; reacts to IOKit notifications.
 import Foundation
 import IOKit
+import AppKit
 
 let port: UInt16 = 47811
 let stateDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/hpdrive")
@@ -76,24 +77,38 @@ final class Session {
         guard let dev, !gone else { return }
         log("connected: \(dev.manufacturer) \(dev.model)")
 
+        var name = dev.friendlyName.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { name = "\(dev.manufacturer.capitalized) \(dev.model)".trimmingCharacters(in: .whitespaces) }
+        if name.isEmpty { name = "Android" }
+        name = name.replacingOccurrences(of: "/", with: "-")
+
         // Storage stays empty until the phone is unlocked and "Allow" is tapped.
         var ids = [UInt32]()
         var told = false
         while !gone && dev.alive {
             ids = (try? dev.storageIDs()) ?? []
             if !ids.isEmpty { break }
-            if !told { log("waiting: unlock the phone and allow access to phone data"); told = true }
+            if !told {
+                log("waiting: unlock the phone and allow access to phone data")
+                StatusUI.shared.set(.waiting(name))
+                told = true
+            }
             Thread.sleep(forTimeInterval: 2)
         }
         guard !gone, dev.alive else { return }
         let storages = ids.compactMap { try? dev.storageInfo($0) }
 
-        var name = dev.friendlyName.trimmingCharacters(in: .whitespaces)
-        if name.isEmpty { name = "\(dev.manufacturer.capitalized) \(dev.model)".trimmingCharacters(in: .whitespaces) }
-        if name.isEmpty { name = "Android" }
-        name = name.replacingOccurrences(of: "/", with: "-")
-
         let fs = PhoneFS(dev: dev, storages: storages)
+        // The phone tells us when files change (new photo, delete on the phone...):
+        // drop cached listings then, instead of re-reading folders on a short timer.
+        dev.onEvent = { code, _ in
+            switch code {
+            case 0x4002, 0x4003, 0x4007, 0x400C, 0x4004, 0x4005: fs.invalidateAll()
+            default: break
+            }
+            if debugLog { log(String(format: "event 0x%04x", code)) }
+        }
+        dev.startEvents()
         let srv = DAVServer(port: port, volumeName: name, fs: fs)
         do { try srv.start() } catch { log("\(error)"); return }
         server = srv
@@ -102,7 +117,12 @@ final class Session {
 
         for stale in existingMounts(of: url) { forceUnmount(stale) }
         mountPoint = mount(url)
-        if let mp = mountPoint { log("mounted at \(mp)") }
+        if let mp = mountPoint {
+            log("mounted at \(mp)")
+            StatusUI.shared.set(.mounted(name, url, mp))
+        } else {
+            StatusUI.shared.set(.connected(name, url))
+        }
         if gone { teardown(reason: "phone unplugged") }
     }
 
@@ -116,6 +136,7 @@ final class Session {
         dev?.close(); dev = nil
         try? FileManager.default.removeItem(at: urlFile)
         IOObjectRelease(service)
+        StatusUI.shared.set(.idle)
     }
 }
 
@@ -196,4 +217,10 @@ let kr = IOServiceAddMatchingNotification(notifyPort, kIOFirstMatchNotification,
 guard kr == KERN_SUCCESS else { log("IOKit notification failed: \(kr)"); exit(1) }
 handleNewInterfaces(iterator)
 log("hpdrive ready (waiting for an Android phone)")
-dispatchMain()
+
+// Menu bar item + notifications. The IOKit notifications above run on the main
+// queue, which NSApplication keeps serving.
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+StatusUI.shared.install()
+app.run()

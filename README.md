@@ -5,8 +5,12 @@ Show an Android phone in the macOS Finder over USB as an ordinary drive. You can
 It talks **MTP** (the "File transfer" USB mode) directly, so it does **not** need USB debugging or adb. That matters on phones where banking apps refuse to run while developer options are on.
 
 - No dependencies: no libusb, no macFUSE, no kernel extension, no admin rights
-- About 350 KB binary, about 6 MB memory, 0% CPU while no phone is plugged in
+- Small binary, about 13 MB memory, 0% CPU while no phone is plugged in
 - The phone appears in Finder about a second after you allow access, and disappears when unplugged
+- About 35 MB/s both ways on USB 2 (Galaxy A53), and memory stays flat during multi-gigabyte copies
+- A menu bar icon shows the phone's state, with Open in Finder, Eject, Check for Updates and the log
+- Notifications tell you when to tap **Allow** on the phone and when it is ready
+- Photos taken or files deleted on the phone show up in Finder within a second (MTP events)
 
 ## How it works
 
@@ -17,7 +21,8 @@ Android phone ──USB (MTP)──▶ hpdrive ──WebDAV on 127.0.0.1──�
 1. **MTP client** (`Sources/MTP.swift`). It implements MTP/PTP from scratch on Apple's `IOUSBHost` framework, using bulk transfers on the phone's MTP interface. It lists folders with `GetObjectPropList`, reads with Android's `GetPartialObject64`, and writes large files in pieces with Android's edit extension. Because of the piecewise reads and writes, one big transfer doesn't block browsing.
 2. **Path layer** (`Sources/PhoneFS.swift`). It maps paths to MTP handles and keeps a short-lived cache of folder listings. macOS metadata files (`._*`, `.DS_Store`) stay in memory and are never written to the phone.
 3. **WebDAV server** (`Sources/DAV.swift`). A small server that listens only on loopback. It refuses requests that carry an `Origin` header or a foreign `Host` header, which blocks access from web pages and DNS rebinding.
-4. **Daemon** (`Sources/main.swift`). It waits for IOKit notifications about a USB interface named `MTP`. iPhones and cameras use PTP, so it leaves them alone. When a phone arrives, it opens a session and waits until access is allowed on the phone. It then mounts the volume with `mount_webdav` and force-unmounts it when the phone is unplugged.
+4. **Menu bar and notifications** (`Sources/StatusUI.swift`).
+5. **Daemon** (`Sources/main.swift`). It waits for IOKit notifications about a USB interface named `MTP`. iPhones and cameras use PTP, so it leaves them alone. When a phone arrives, it opens a session and waits until access is allowed on the phone. It then mounts the volume with `mount_webdav` and force-unmounts it when the phone is unplugged.
 
 ## Download and install
 
@@ -63,6 +68,9 @@ The log is written to `~/Library/Logs/hpdrive.log`.
 ## Notes and limits
 
 - Only one phone at a time.
+- Copied files get the current date on the phone: macOS's WebDAV client never sends the original modification date.
+- Seeking in a large file (for example scrubbing a video) first downloads the file up to that point, because macOS's WebDAV client reads whole files.
+- If you choose **Quit** in the menu bar, hpdrive stays off until the next login or until you open it again.
 - WebDAV volumes have no Trash, so deleted files are removed immediately. Finder warns you before it deletes.
 - Opening a folder with thousands of photos takes a moment the first time. Finder's icon previews download every visible image. If that feels slow, turn off *Show icon preview* in View → Show View Options.
 - The volume declares `.metadata_never_index`, so Spotlight does not crawl the phone over USB.

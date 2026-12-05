@@ -161,11 +161,17 @@ protocol ByteSource {
 final class MTPDevice {
     private var intf: IOUSBHostInterface?
     private var inPipe: IOUSBHostPipe!
+    private var eventPipe: IOUSBHostPipe?
+    private let eventBuf = NSMutableData(length: 64)!
+    /// Called (on the USB queue) for device events such as ObjectAdded (0x4002) or ObjectRemoved (0x4003).
+    var onEvent: ((UInt16, [UInt32]) -> Void)?
     private var outPipe: IOUSBHostPipe!
     private var maxPacket = 512
     private let chunk = 512 * 1024
     private var inBuf: NSMutableData!
-    private let outRaw = UnsafeMutableRawPointer.allocate(byteCount: 512 * 1024, alignment: 16)
+    /// One persistent send buffer (like inBuf). Creating a new NSData per USB request made
+    /// IOUSBHost set up fresh memory each time, which piled up as GBs during big uploads.
+    private var outBuf: NSMutableData!
     private var tid: UInt32 = 0
     private var needsResync = false
 
@@ -196,6 +202,9 @@ final class MTPDevice {
                 outPipe = p
                 maxPacket = max(64, Int(p.descriptors.pointee.descriptor.wMaxPacketSize & 0x7FF))
             }
+            if eventPipe == nil, let p = try? i.copyPipe(withAddress: 0x80 | a), p.descriptors.pointee.descriptor.bmAttributes & 3 == 3 {
+                eventPipe = p
+            }
             if inPipe == nil, let p = try? i.copyPipe(withAddress: 0x80 | a), p.descriptors.pointee.descriptor.bmAttributes & 3 == 2 {
                 inPipe = p
             }
@@ -203,6 +212,7 @@ final class MTPDevice {
         guard inPipe != nil, outPipe != nil else { i.destroy(); throw MTPError.usb("bulk endpoints not found") }
         // Plain buffers: IOUSBHost ioData buffers cannot change length.
         inBuf = NSMutableData(length: chunk)
+        outBuf = NSMutableData(capacity: chunk)!
     }
 
     func close() {
@@ -213,9 +223,31 @@ final class MTPDevice {
         intf = nil
     }
 
-    deinit { outRaw.deallocate() }
 
     // MARK: Session
+
+    /// Listen on the interrupt endpoint for device events. Costs nothing while idle:
+    /// one request stays queued in the USB stack until the phone reports a change.
+    func startEvents() {
+        guard let p = eventPipe, alive else { return }
+        eventBuf.length = 64
+        do {
+            try p.enqueueIORequest(with: eventBuf, completionTimeout: 0) { [weak self] status, n in
+                guard let self, self.alive, status == kIOReturnSuccess else { return }
+                if n >= 8 {
+                    let b = UnsafeRawPointer(self.eventBuf.bytes)
+                    let code = b.loadUnaligned(fromByteOffset: 6, as: UInt16.self).littleEndian
+                    var params = [UInt32]()
+                    var off = 12
+                    while off + 4 <= n { params.append(b.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian); off += 4 }
+                    self.onEvent?(code, params)
+                }
+                self.startEvents()
+            }
+        } catch {
+            log("event listener stopped: \(error.localizedDescription)")
+        }
+    }
 
     func openSession() throws {
         lock.lock(); defer { lock.unlock() }
@@ -255,19 +287,29 @@ final class MTPDevice {
         }
     }
 
+    /// Make the send buffer full-size and return where to stage bytes. Call before staging:
+    /// growing an NSMutableData zero-fills, so it must never grow after bytes are staged.
+    private func stage() -> UnsafeMutableRawPointer {
+        outBuf.length = chunk
+        return outBuf.mutableBytes
+    }
+
+    /// Send the first `count` staged bytes (shrinking the length keeps them intact).
     private func bulkOut(_ count: Int, timeout: TimeInterval) throws {
-        // Wrap the persistent buffer without copying; changing an NSMutableData's
-        // length would zero-fill (and could move) the bytes already staged.
-        let d = NSMutableData(bytesNoCopy: outRaw, length: count, freeWhenDone: false)
+        outBuf.length = count
         var n = 0
-        try check("write") { try outPipe.__sendIORequest(with: d, bytesTransferred: &n, completionTimeout: timeout) }
+        try autoreleasepool {
+            try check("write") { try outPipe.__sendIORequest(with: outBuf, bytesTransferred: &n, completionTimeout: timeout) }
+        }
         if n != count { needsResync = true; throw MTPError.usb("short write \(n)/\(count)") }
     }
 
     private func bulkIn(timeout: TimeInterval) throws -> Int {
         inBuf.length = chunk
         var n = 0
-        try check("read") { try inPipe.__sendIORequest(with: inBuf, bytesTransferred: &n, completionTimeout: timeout) }
+        try autoreleasepool {
+            try check("read") { try inPipe.__sendIORequest(with: inBuf, bytesTransferred: &n, completionTimeout: timeout) }
+        }
         return n
     }
 
@@ -306,9 +348,8 @@ final class MTPDevice {
         if needsResync { resync() }
         tid &+= 1
         let t = tid
-        let base = outRaw
-
         // Command phase
+        var base = stage()
         writeHeader(base, length: UInt32(12 + 4 * params.count), type: 1, code: code, tid: t)
         for (k, v) in params.enumerated() { base.storeBytes(of: v.littleEndian, toByteOffset: 12 + 4 * k, as: UInt32.self) }
         try bulkOut(12 + 4 * params.count, timeout: 10)
@@ -316,10 +357,16 @@ final class MTPDevice {
         // Data out phase
         if let src = send {
             let total = 12 + src.size
-            writeHeader(base, length: total > 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(total), type: 2, code: code, tid: t)
-            var filled = 12
             var remaining = src.size
+            var first = true
             while true {
+                base = stage()
+                var filled = 0
+                if first {
+                    writeHeader(base, length: total > 0xFFFF_FFFF ? 0xFFFF_FFFF : UInt32(total), type: 2, code: code, tid: t)
+                    filled = 12
+                    first = false
+                }
                 while filled < chunk && remaining > 0 {
                     let want = Int(min(UInt64(chunk - filled), remaining))
                     let n = try src.read(into: base + filled, max: want)
@@ -332,7 +379,6 @@ final class MTPDevice {
                     if filled % maxPacket == 0 { try bulkOut(0, timeout: 10) }
                     break
                 }
-                filled = 0
             }
         }
 

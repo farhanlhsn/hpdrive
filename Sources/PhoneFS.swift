@@ -23,7 +23,7 @@ func isJunkName(_ n: String) -> Bool {
 final class PhoneFS {
     let dev: MTPDevice
     private(set) var storages: [StorageInfo]
-    private let ttl: TimeInterval = 4
+    private let ttl: TimeInterval = 30 // listings are also dropped on every device event
     private var cache = [String: (time: Date, items: [Entry])]()
     private var overlay = [String: (data: Data, time: Date)]()
     private var overlayBytes = 0
@@ -166,7 +166,7 @@ final class PhoneFS {
     /// Large files are sent in pieces (Android edit extension) so other Finder
     /// requests are not stuck behind one long transfer.
     private func upload(dir: Entry, name: String, source: ByteSource) throws -> UInt32 {
-        let piece = 8 << 20
+        let piece = 16 << 20
         if source.size > UInt64(piece), dev.canEditPartial {
             let h = try dev.upload(storage: dir.storage, parent: dir.handle, name: name, source: DataSource(Data()))
             do {

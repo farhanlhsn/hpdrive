@@ -53,7 +53,7 @@ private func installedBinary() -> String? {
     return args.first
 }
 
-private func agentRunning() -> Bool { launchctl(["print", "\(guiDomain)/\(agentLabel)"]) == 0 }
+private func agentLoaded() -> Bool { launchctl(["print", "\(guiDomain)/\(agentLabel)"]) == 0 }
 
 @discardableResult
 private func alert(_ title: String, _ text: String, buttons: [String] = ["OK"], style: NSAlert.Style = .informational) -> Int {
@@ -83,7 +83,9 @@ func runInstallerUI() -> Never {
         exit(0)
     }
 
-    if installedBinary() == bin && agentRunning() {
+    if installedBinary() == bin && agentLoaded() {
+        // Make sure it is actually running (the user may have chosen Quit in the menu bar).
+        launchctl(["kickstart", "\(guiDomain)/\(agentLabel)"])
         let choice = alert("hpdrive is running",
                            howTo + "\n\nIt starts automatically when you log in.",
                            buttons: ["OK", "Uninstall"])

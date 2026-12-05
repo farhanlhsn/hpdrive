@@ -23,7 +23,11 @@ final class Conn {
         if start > 0 && start == end { start = 0; end = 0 }
         if end == buf.count {
             if start == 0 { throw FSError.badRequest }
-            buf.replaceSubrange(0..<(end - start), with: buf[start..<end]); end -= start; start = 0
+            // Shift the unread bytes down in place. (replaceSubrange with a slice of the same
+            // array forces a copy-on-write of the whole buffer on every refill.)
+            let (s0, len) = (start, end - start)
+            buf.withUnsafeMutableBytes { p in _ = memmove(p.baseAddress!, p.baseAddress! + s0, len) }
+            end = len; start = 0
         }
         let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + end, $0.count - end) }
         if n <= 0 { return false }
@@ -136,10 +140,17 @@ final class FileSource: ByteSource {
         fh = try FileHandle(forReadingFrom: url)
         size = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
     }
+    // read(2) straight into the caller's buffer. FileHandle.readData returns an autoreleased
+    // copy per call, and a whole PUT runs inside one autorelease pool, so memory grew with the upload.
     func read(into buf: UnsafeMutableRawPointer, max: Int) throws -> Int {
-        let d = fh.readData(ofLength: max)
-        d.withUnsafeBytes { if $0.count > 0 { buf.copyMemory(from: $0.baseAddress!, byteCount: $0.count) } }
-        return d.count
+        var got = 0
+        while got < max {
+            let n = Darwin.read(fh.fileDescriptor, buf + got, max - got)
+            if n < 0 { if errno == EINTR { continue }; throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if n == 0 { break }
+            got += n
+        }
+        return got
     }
     deinit { try? fh.close(); try? FileManager.default.removeItem(at: url) }
 }
@@ -210,10 +221,18 @@ final class DAVServer {
 
     private func serve(_ conn: Conn) {
         while !stopped {
-            guard let line = try? conn.readLine() else { return }
-            if line.isEmpty { continue }
+            let again: Bool = autoreleasepool { serveOne(conn) }
+            if !again { return }
+        }
+    }
+
+    /// Handle one request. Returns false when the connection should close.
+    private func serveOne(_ conn: Conn) -> Bool {
+        do {
+            guard let line = try? conn.readLine() else { return false }
+            if line.isEmpty { return true }
             let parts = line.split(separator: " ")
-            guard parts.count >= 3 else { return }
+            guard parts.count >= 3 else { return false }
             var headers = [String: String]()
             while let l = try? conn.readLine(), !l.isEmpty {
                 if let c = l.firstIndex(of: ":") {
@@ -248,7 +267,7 @@ final class DAVServer {
                 if body != nil { closeAfter = true }
                 try? respond(conn, code, text, headers: closeAfter ? ["Connection": "close"] : [:])
             }
-            if closeAfter { return }
+            return !closeAfter
         }
     }
 
@@ -287,7 +306,9 @@ final class DAVServer {
         var p = raw
         if let q = p.firstIndex(of: "?") { p = String(p[..<q]) }
         if p.hasPrefix("http://") || p.hasPrefix("https://") { p = URLComponents(string: p)?.percentEncodedPath ?? "/" }
-        var segs = p.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+        // Android (Linux) names are NFC; macOS may send decomposed (NFD) accents.
+        // Store new names as NFC. Lookups match either form: Swift compares strings canonically.
+        var segs = p.split(separator: "/").map { (String($0).removingPercentEncoding ?? String($0)).precomposedStringWithCanonicalMapping }
         if segs.isEmpty { return [] }
         guard segs.first == volumeName else { return nil }
         segs.removeFirst()
@@ -448,7 +469,7 @@ final class DAVServer {
         do {
             let dev = fs.dev
             if dev.supportsPartial64 || (dev.supportsPartial && to < 0xFFFF_FFFF) {
-                let piece: UInt64 = 4 << 20
+                let piece: UInt64 = 16 << 20 // measured: 4 MB 32.5, 8 MB 36.4, 16 MB 39.6 MB/s (USB 2)
                 var off = from
                 while off <= to {
                     let n = UInt32(min(piece, to - off + 1))
